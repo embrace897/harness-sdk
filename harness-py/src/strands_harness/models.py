@@ -106,11 +106,17 @@ _BEDROCK_QWEN_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "ma
 _BEDROCK_XAI_LEVELS = ("low", "medium", "high", "xhigh")
 _BEDROCK_NOVA_LEVELS = ("low", "medium", "high")
 _GOOGLE_LEVELS = ("low", "medium", "high")
+_GOOGLE_NONE_LEVELS = ("none", "low", "medium", "high")
 _GOOGLE_MINIMAL_LEVELS = ("minimal", "low", "medium", "high")
+# Gemini 2.5 models take an integer ``thinking_budget`` rather than ``thinking_level``; values match
+# Google's documented reasoning-effort mapping (https://ai.google.dev/gemini-api/docs/openai#thinking).
+# Gemini 2.5 Pro cannot disable thinking, so only Flash variants advertise ``none`` (budget 0).
+_GEMINI_2_5_THINKING_BUDGETS = {"none": 0, "low": 1_024, "medium": 8_192, "high": 24_576}
 # Per-model levels: https://ai.google.dev/gemini-api/docs/thinking#controlling-thinking for Gemini;
 # Gemma 4 on Mantle only reasons at ``high``.
 _MODEL_LEVELS = {
     "google": (
+        ("gemini-2.5-flash", _GOOGLE_NONE_LEVELS),
         ("gemini-3.1-flash-lite-image", ("minimal", "high")),
         ("gemini-3.6-flash", _GOOGLE_MINIMAL_LEVELS),
         ("gemini-3.5-flash", _GOOGLE_MINIMAL_LEVELS),
@@ -309,6 +315,11 @@ def _bedrock_mantle(model_id: str, effort: str | None, web_search: bool, caching
     )
 
 
+def _is_gemini_2_5(model_id: str) -> bool:
+    bare = model_id.removeprefix("models/")
+    return bare == "gemini-2.5" or bare.startswith("gemini-2.5-")
+
+
 def _gemini(model_id: str, effort: str | None, web_search: bool, caching: bool) -> Model:
     # ``caching`` is unused: Gemini caches implicitly server-side (models 2.5 and newer).
     from google.genai import types as genai_types
@@ -316,8 +327,11 @@ def _gemini(model_id: str, effort: str | None, web_search: bool, caching: bool) 
 
     extra: dict[str, Any] = {}
     if effort is not None:
-        extra["params"] = {"thinking_config": {"thinking_level": effort}}
-    # ``gemini_tools`` is appended alongside function declarations, so search coexists with tools.
+        if _is_gemini_2_5(model_id):
+            extra["params"] = {"thinking_config": {"thinking_budget": _GEMINI_2_5_THINKING_BUDGETS[effort]}}
+        else:
+            extra["params"] = {"thinking_config": {"thinking_level": effort}}
+    # ``gemini_tools`` is appended alongside function declarations, so search coexists with tools on Gemini 3+.
     if web_search:
         extra["gemini_tools"] = [genai_types.Tool(google_search=genai_types.GoogleSearch())]
     return GeminiModel(model_id=model_id, **extra)
@@ -355,7 +369,8 @@ class Provider(NamedTuple):
     ``web_search`` is enabled through model config on the providers whose SDK exposes a
     non-clobbering seam for it (OpenAI Responses ``params.tools`` for OpenAI and bedrock-mantle,
     Gemini ``gemini_tools``, Anthropic-direct ``anthropic_tools``); ``_has_web_search`` narrows
-    bedrock-mantle to its GPT-5, GPT-6, and Daybreak models. Bedrock has none (Converse has no
+    bedrock-mantle to its GPT-5, GPT-6, and Daybreak models and excludes Gemini 2.5 (which rejects
+    built-in Google Search alongside function declarations). Bedrock has none (Converse has no
     mechanism, and Anthropic's web search tool isn't served on Bedrock), so every other Bedrock API
     gets AgentCore web search as a harness tool instead (``_web_search_kind``).
 
@@ -394,7 +409,8 @@ def _check_effort(effort: object) -> None:
 
 def _model_levels(provider_name: str, model_id: str, default: tuple[str, ...]) -> tuple[str, ...]:
     rows = _MODEL_LEVELS.get(provider_name, ())
-    return next((levels for prefix, levels in rows if model_id.startswith(prefix)), default)
+    bare = model_id.removeprefix("models/") if provider_name == "google" else model_id
+    return next((levels for prefix, levels in rows if bare.startswith(prefix)), default)
 
 
 def _default_effort(model_id: str, levels: tuple[str, ...], recommended: str | None) -> str | None:
@@ -448,7 +464,12 @@ def _has_web_search(provider_name: str, name: str) -> bool:
     if provider is None or not provider.web_search:
         return False
     # Only Mantle's GPT-5, GPT-6, and Daybreak models serve Bedrock Web Search; others reject the tool (HTTP 400).
-    return provider_name != "bedrock-mantle" or name.startswith(_BEDROCK_GPT_PREFIXES)
+    if provider_name == "bedrock-mantle":
+        return name.startswith(_BEDROCK_GPT_PREFIXES)
+    # Gemini 2.5 rejects built-in Google Search alongside custom function declarations (HTTP 400).
+    if provider_name == "google" and _is_gemini_2_5(name):
+        return False
+    return True
 
 
 def _anthropic_bedrock_client(model: Model) -> Any:

@@ -546,6 +546,61 @@ def test_google_uses_model_id_directly():
     assert "params" not in model.config
 
 
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "gemini-2.5-pro",
+        "gemini-2.5-pro-preview-06-05",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "models/gemini-2.5-flash",
+    ],
+)
+@pytest.mark.parametrize(
+    ("effort", "budget"),
+    [("auto", 24_576), ("low", 1_024), ("medium", 8_192), ("high", 24_576)],
+)
+def test_gemini_2_5_maps_effort_to_thinking_budget(model_id, effort, budget):
+    # https://github.com/strands-agents/harness-sdk/issues/6510
+    model = resolve(f"google/{model_id}", effort=effort)
+    assert model.config["params"] == {"thinking_config": {"thinking_budget": budget}}
+
+
+@pytest.mark.parametrize("model_id", ["gemini-2.5-flash", "gemini-2.5-flash-lite", "models/gemini-2.5-flash"])
+def test_gemini_2_5_flash_effort_off_sets_zero_thinking_budget(model_id):
+    model = resolve(f"google/{model_id}", effort="off")
+    assert model.config["params"] == {"thinking_config": {"thinking_budget": 0}}
+
+
+def test_gemini_2_5_pro_effort_off_omits_thinking_config():
+    # Gemini 2.5 Pro cannot disable thinking (thinking_budget=0 is rejected by the API).
+    model = resolve("google/gemini-2.5-pro", effort="off")
+    assert "params" not in model.config
+
+
+@pytest.mark.parametrize("model_id", ["gemini-2.5-pro", "gemini-2.5-flash"])
+def test_gemini_2_5_rejects_unsupported_effort_levels(model_id):
+    with pytest.raises(ValueError, match=f"not supported by model {model_id}. Supported levels: low, medium, high"):
+        resolve(f"google/{model_id}", effort="minimal")
+
+
+@pytest.mark.parametrize("model_id", ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"])
+def test_gemini_2_5_omits_google_search_gemini_tools(model_id):
+    # https://github.com/strands-agents/harness-sdk/issues/6510
+    spec = f"google/{model_id}"
+    assert supports_web_search(spec) is False
+    assert "gemini_tools" not in resolve(spec, web_search=True).config
+
+
+def test_create_harness_with_gemini_2_5_uses_thinking_budget_without_google_search():
+    from strands_harness import create_harness
+
+    agent = create_harness(model="google/gemini-2.5-flash")
+    assert agent.model.config["params"] == {"thinking_config": {"thinking_budget": 24_576}}
+    assert "gemini_tools" not in agent.model.config
+    assert "web_search" not in agent.tool_names
+
+
 def test_openai_maps_to_reasoning_effort():
     model = resolve("openai/gpt-5.6-sol", effort="high")
     assert isinstance(model, Model)
