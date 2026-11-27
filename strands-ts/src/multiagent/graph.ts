@@ -119,9 +119,11 @@ export interface GraphOptions extends GraphConfig {
  * Key design choices vs the Python SDK:
  * - Construction uses a declarative options object rather than a mutable GraphBuilder.
  *   Nodes and edges are passed directly to the constructor.
- * - Dependency resolution uses AND semantics: a node runs only when all incoming edges
- *   are satisfied. Python uses OR semantics, firing a node when any single incoming
- *   edge from the completed batch is satisfied.
+ * - Dependency resolution uses AND semantics over active incoming edges: a node runs
+ *   once every incoming edge that can still fire (excluding unreachable conditional branches
+ *   and cycle back-edges) has fired, and at least one incoming edge has fired. Python uses
+ *   OR semantics, firing a node when any single incoming edge from the completed batch is
+ *   satisfied.
  * - Nodes are launched individually as they become ready (up to maxConcurrency). Python
  *   executes in discrete batches, waiting for the entire batch to complete before
  *   scheduling the next set of nodes.
@@ -290,6 +292,8 @@ export class Graph implements MultiAgent {
 
     const queue = new Queue<NodeExecutionOutput>()
     const streams = new Map<string, Promise<void>>()
+    const edgeOutcomes = new Map<Edge, boolean>()
+    const waiting = new Set<Node>()
 
     const multiAgentSpan = this._tracer.startMultiAgentSpan({
       orchestratorId: this.id,
@@ -329,7 +333,11 @@ export class Graph implements MultiAgent {
           }
           return node
         })
-      : ((await this._findResumeTargets(state)) ?? [...this._sources])
+      : ((await this._findResumeTargets(state, edgeOutcomes)) ?? [...this._sources])
+
+    for (const target of targets) {
+      this._resetNodeEdgeOutcomes(target.id, edgeOutcomes)
+    }
 
     // Wall-clock timeout for the whole graph invocation. External cancellation is kept
     // on its own signal so the loop's abort checks below can distinguish the two causes
@@ -420,7 +428,7 @@ export class Graph implements MultiAgent {
             continue
           }
 
-          const ready = await this._findReady(node, state, streams, targets)
+          const ready = await this._findReady(node, state, streams, targets, edgeOutcomes, waiting)
           if (ready.length > 0) {
             yield* this._emit(
               new MultiAgentHandoffEvent({
@@ -430,6 +438,10 @@ export class Graph implements MultiAgent {
                 invocationState,
               })
             )
+            for (const target of ready) {
+              this._resetNodeEdgeOutcomes(target.id, edgeOutcomes)
+              waiting.delete(target)
+            }
             targets.push(...ready)
           }
         }
@@ -836,12 +848,27 @@ export class Graph implements MultiAgent {
    *
    * @returns Array of ready nodes, or `undefined` if state was not restored (fresh start)
    */
-  private async _findResumeTargets(state: MultiAgentState): Promise<Node[] | undefined> {
+  private async _findResumeTargets(
+    state: MultiAgentState,
+    edgeOutcomes: Map<Edge, boolean>
+  ): Promise<Node[] | undefined> {
     // No completed nodes in state means fresh start (state was not restored)
     const hasCompletedNodes = [...state.nodes.values()].some((ns) => ns.status === Status.COMPLETED)
     if (!hasCompletedNodes) return undefined
 
+    for (const [id, ns] of state.nodes) {
+      if (ns.status !== Status.COMPLETED) continue
+      for (const edge of this.edges) {
+        if (edge.source.id === id) {
+          edgeOutcomes.set(edge, await edge.handler(state))
+        }
+      }
+    }
+
     const ready: Node[] = []
+    const frontier = new Set<string>()
+    const pendingWithIncoming: { id: string; node: Node; incoming: Edge[] }[] = []
+
     for (const [id, node] of this.nodes) {
       if (state.node(id)?.status === Status.COMPLETED) continue
 
@@ -849,8 +876,16 @@ export class Graph implements MultiAgent {
       if (incoming.length === 0) {
         // Source node that hasn't completed
         ready.push(node)
-      } else if (await this._allDependenciesSatisfied(incoming, state)) {
+        frontier.add(id)
+      } else {
+        pendingWithIncoming.push({ id, node, incoming })
+      }
+    }
+
+    for (const { id, node, incoming } of pendingWithIncoming) {
+      if (this._areDependenciesSatisfied(id, incoming, state, edgeOutcomes, frontier)) {
         ready.push(node)
+        frontier.add(id)
       }
     }
 
@@ -861,19 +896,106 @@ export class Graph implements MultiAgent {
       return ready
     }
 
+    edgeOutcomes.clear()
     logger.debug('all nodes completed in restored state | starting fresh')
     return undefined
   }
 
   /**
-   * Checks whether all incoming edges have completed sources with satisfied conditions.
+   * Clears cached edge outcomes entering or leaving a node about to be scheduled so
+   * re-entered loop nodes re-evaluate conditions and wait for active branches fresh.
    */
-  private async _allDependenciesSatisfied(incoming: Edge[], state: MultiAgentState): Promise<boolean> {
-    for (const edge of incoming) {
-      if (state.node(edge.source.id)?.status !== Status.COMPLETED) return false
-      if (!(await edge.handler(state))) return false
+  private _resetNodeEdgeOutcomes(nodeId: string, edgeOutcomes: Map<Edge, boolean>): void {
+    for (const edge of this.edges) {
+      if (edge.source.id === nodeId || edge.target.id === nodeId) {
+        edgeOutcomes.delete(edge)
+      }
     }
-    return true
+  }
+
+  /**
+   * Checks whether `targetId` is reachable from `startId` via one or more edges.
+   */
+  private _canReach(startId: string, targetId: string): boolean {
+    const visited = new Set<string>()
+    const queue = [startId]
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      if (current === targetId) return true
+      if (visited.has(current)) continue
+      visited.add(current)
+      for (const edge of this.edges) {
+        if (edge.source.id === current && !visited.has(edge.target.id)) {
+          queue.push(edge.target.id)
+        }
+      }
+    }
+    return false
+  }
+
+  /**
+   * Checks whether `targetId` is reachable from any node in `frontier` without passing
+   * through `avoidId` (prevents a cycle back-edge from appearing as an unresolved live branch).
+   */
+  private _canReachFromFrontier(frontier: ReadonlySet<string>, targetId: string, avoidId: string): boolean {
+    const visited = new Set<string>()
+    const queue = [...frontier]
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      if (current === targetId) return true
+      if (current === avoidId || visited.has(current)) continue
+      visited.add(current)
+      for (const edge of this.edges) {
+        if (edge.source.id === current && !visited.has(edge.target.id)) {
+          queue.push(edge.target.id)
+        }
+      }
+    }
+    return false
+  }
+
+  /**
+   * Checks whether a target node can execute: at least one incoming edge has fired,
+   * no non-cycle incoming edge was explicitly rejected by its handler, no source failed,
+   * and no remaining active incoming edge can still fire from the execution frontier.
+   */
+  private _areDependenciesSatisfied(
+    targetId: string,
+    incoming: Edge[],
+    state: MultiAgentState,
+    edgeOutcomes: ReadonlyMap<Edge, boolean>,
+    frontier: ReadonlySet<string>,
+    triggeringNodeId?: string
+  ): boolean {
+    let anyFired = false
+
+    for (const edge of incoming) {
+      const outcome = edgeOutcomes.get(edge)
+      if (outcome === true) {
+        anyFired = true
+        continue
+      }
+
+      const isCycleBackEdge = this._canReach(targetId, edge.source.id)
+
+      if (outcome === false) {
+        if (isCycleBackEdge && edge.source.id !== triggeringNodeId) continue
+        return false
+      }
+
+      const sourceStatus = state.node(edge.source.id)?.status
+      if (sourceStatus === Status.FAILED || sourceStatus === Status.CANCELLED || sourceStatus === Status.INTERRUPTED) {
+        return false
+      }
+
+      if (isCycleBackEdge) continue
+
+      if (this._canReachFromFrontier(frontier, edge.source.id, targetId)) {
+        return false
+      }
+    }
+
+    return anyFired
   }
 
   private _checkSteps(state: MultiAgentState): void {
@@ -884,31 +1006,59 @@ export class Graph implements MultiAgent {
 
   /**
    * Finds downstream nodes that are ready to execute after a node completes.
-   * A target is ready when all its incoming edge sources are COMPLETED and all edge handlers return true.
+   * Evaluates each outgoing edge once, queues newly satisfied targets, and retains
+   * partial-join targets in `waiting` until remaining active branches resolve.
    *
    * @param node - The node that just completed execution.
    * @param state - Current multi-agent execution state.
    * @param streams - Map of node IDs to their in-flight execution promises.
    * @param targets - Nodes already queued for execution.
+   * @param edgeOutcomes - Evaluated outgoing edge outcomes for the current invocation.
+   * @param waiting - Join nodes that have received at least one fired edge and await siblings.
    * @returns Nodes that are ready to execute.
    */
   private async _findReady(
     node: Node,
     state: MultiAgentState,
     streams: ReadonlyMap<string, Promise<void>>,
-    targets: readonly Node[]
+    targets: readonly Node[],
+    edgeOutcomes: Map<Edge, boolean>,
+    waiting: Set<Node>
   ): Promise<Node[]> {
     if (state.node(node.id)?.status !== Status.COMPLETED) return []
 
-    const ready: Node[] = []
-
+    const passedTargets: Node[] = []
     for (const edge of this.edges.filter((e) => e.source.id === node.id)) {
-      // skip if the target is already running or queued
-      if (streams.has(edge.target.id) || targets.some((n) => n.id === edge.target.id)) continue
+      const passed = await edge.handler(state)
+      edgeOutcomes.set(edge, passed)
+      if (passed && !passedTargets.includes(edge.target)) {
+        passedTargets.push(edge.target)
+      }
+    }
 
-      const incoming = this.edges.filter((e) => e.target.id === edge.target.id)
-      if (await this._allDependenciesSatisfied(incoming, state)) {
-        ready.push(edge.target)
+    const candidates: Node[] = [...passedTargets]
+    for (const w of waiting) {
+      if (!candidates.includes(w)) candidates.push(w)
+    }
+
+    const ready: Node[] = []
+    for (const target of candidates) {
+      // skip if the target is already running or queued
+      if (streams.has(target.id) || targets.some((n) => n.id === target.id)) continue
+
+      const incoming = this.edges.filter((e) => e.target.id === target.id)
+      const frontier = new Set<string>([
+        ...streams.keys(),
+        ...targets.map((n) => n.id),
+        ...ready.map((n) => n.id),
+        ...passedTargets.filter((n) => n.id !== target.id).map((n) => n.id),
+      ])
+
+      if (this._areDependenciesSatisfied(target.id, incoming, state, edgeOutcomes, frontier, node.id)) {
+        ready.push(target)
+        waiting.delete(target)
+      } else if (passedTargets.includes(target)) {
+        waiting.add(target)
       }
     }
 
